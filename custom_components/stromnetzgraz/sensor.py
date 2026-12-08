@@ -11,6 +11,10 @@ import aiohttp
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
+try:  # Fix: newer Home Assistant requires mean_type / unit_class in metadata
+    from homeassistant.components.recorder.models import StatisticMeanType
+except ImportError:  # older Home Assistant
+    StatisticMeanType = None
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
@@ -241,5 +245,8 @@ class SNGrazDataCoordinator(DataUpdateCoordinator):
                 statistic_id=statistic_id,
                 unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
             )
+            if StatisticMeanType is not None:
+                metadata["mean_type"] = StatisticMeanType.NONE
+                metadata["unit_class"] = "energy"
             _LOGGER.info(f"adding {len(statistics)} entries to {statistic_id}")
             async_add_external_statistics(self.hass, metadata, statistics)
