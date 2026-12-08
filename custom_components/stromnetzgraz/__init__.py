@@ -17,6 +17,26 @@ from homeassistant.const import (
 from sngraz import StromNetzGraz, InvalidLogin
 from .const import DOMAIN
 
+# --- Fix: readingsAvailableSince nicht auf volle Stunde abrunden (sonst HTTP 400) ---
+import datetime as _dt
+from sngraz.sngraz import SNGrazMeter as _SNGrazMeter
+
+async def _fixed_get_first_reading_date(self):
+    if not self._first_reading_date:
+        resp = await self._sn_inst._sn.query(
+            "getMeterReadingMetaData", {"meterPointId": self.id}
+        )
+        if resp is None:
+            _LOGGER.error("Could not get meter meta data: API query failed")
+            return None
+        self._first_reading_date = _dt.datetime.fromisoformat(
+            resp.get("readingsAvailableSince")
+        ).replace(tzinfo=self._sn_inst._sn.time_zone)
+    return self._first_reading_date
+
+_SNGrazMeter._get_first_reading_date = _fixed_get_first_reading_date
+# --- Ende Fix ---
+
 PLATFORMS = [Platform.SENSOR]
 _LOGGER = logging.getLogger(__name__)
 
