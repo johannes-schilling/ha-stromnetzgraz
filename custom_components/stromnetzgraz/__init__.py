@@ -37,6 +37,64 @@ async def _fixed_get_first_reading_date(self):
 _SNGrazMeter._get_first_reading_date = _fixed_get_first_reading_date
 # --- Ende Fix ---
 
+# --- Fix 2: auch geschätzte Werte (Estimated) übernehmen, sonst fehlen ganze Tage ---
+from sngraz import sngraz as _sngraz_mod
+
+async def _fixed_fetch_data(self, startTime, endTime):
+    if self._opt_state == "OptMiddle":
+        interval = "Daily"
+        endTime = endTime.replace(hour=0, minute=0)
+    elif self._opt_state == "OptIn":
+        interval = "QuarterHourly"
+    else:
+        _LOGGER.warning("Meter is neither OptIn (IME) nor OptMiddle (IMS), no data available")
+        return None
+    if (first_reading := await self._get_first_reading_date()) is None:
+        return None
+    if startTime < first_reading:
+        startTime = first_reading
+    payload = {
+        "unitOfConsump": "KWH",
+        "interval": interval,
+        "meterPointId": self.id,
+        "fromDate": startTime.isoformat(timespec="milliseconds"),
+        "toDate": endTime.isoformat(timespec="milliseconds"),
+    }
+    if (resp := await self._sn_inst._sn.query("getMeterReading", payload)) is None:
+        _LOGGER.error("Could not get meter readings: API query failed")
+        return None
+    readings = resp.get("readings") or []
+    result = []
+    for reading in readings:
+        res = {}
+        for rv in reading.get("readingValues"):
+            if rv.get("readingState") not in ("Valid", "Estimated"):
+                continue
+            if rv.get("value") is None:
+                continue
+            res[rv.get("readingType")] = rv.get("value")
+        if res == {}:
+            continue
+        d = reading.get("readTime")
+        if d.endswith("Z"):
+            d = d[:-1] + "+00:00"
+        res["readTime"] = _dt.datetime.fromisoformat(d)
+        if "CONSUMP" in res and (
+            not self._last_consumption_date or res["readTime"] > self._last_consumption_date
+        ):
+            self._last_consumption_date = res["readTime"]
+            self._last_consumption = res["CONSUMP"]
+        if "MR" in res and (
+            not self._last_reading_date or res["readTime"] > self._last_reading_date
+        ):
+            self._last_reading_date = res["readTime"]
+            self._last_reading = res["MR"]
+        result.append(res)
+    return result
+
+_SNGrazMeter._fetch_data = _fixed_fetch_data
+# --- Ende Fix 2 ---
+
 PLATFORMS = [Platform.SENSOR]
 _LOGGER = logging.getLogger(__name__)
 
