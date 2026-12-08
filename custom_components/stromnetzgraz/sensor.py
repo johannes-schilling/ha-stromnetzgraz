@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta, datetime
+from datetime import timedelta, datetime, timezone
 import logging
 import pandas
 import numpy
@@ -96,9 +96,14 @@ async def async_setup_entry(
         for meter in installation.get_meters():
             _LOGGER.debug(f"Got meter {meter.id}")
             if str(meter.id) not in base_readings:
+                # Fix: some meters deliver no meter readings (MR) at all, only
+                # consumption values. Fall back to 0 = consumption-only mode.
                 if (base_reading := await meter.get_first_reading()) is None:
-                    _LOGGER.error("could not get first reading")
-                    continue
+                    _LOGGER.warning(
+                        "no meter reading (MR) available for %s, using consumption values only",
+                        meter.id,
+                    )
+                    base_reading = 0
                 base_readings[str(meter.id)] = base_reading
 
                 data = {**entry.data, CONF_BASE: base_readings}
@@ -171,131 +176,63 @@ class SNGrazDataCoordinator(DataUpdateCoordinator):
         await self._insert_statistics()
 
     async def _insert_statistics(self):
-        """Insert statistics."""
-        base_readings = self.config_entry.data.get(CONF_BASE)
-        if not base_readings:
-            base_readings = {}
-
+        """Insert statistics (Fix: built from summed consumption values, no meter reading needed)."""
         for meter in self._installation.get_meters():
             if not meter._data:
                 continue
 
-            base_reading = 0
-            if str(meter.id) in base_readings:
-                base_reading = base_readings.get(str(meter.id))
-
-            _LOGGER.info(f"adding historical statistics for {meter._short_name}")
             statistic_id = f"{DOMAIN}:energy_consumption_{meter.id}"
 
             last_stats = await get_instance(self.hass).async_add_executor_job(
-                get_last_statistics,
-                self.hass,
-                1,
-                statistic_id,
-                True,
-                set(),
+                get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
             )
             if not last_stats:
-                # First time we insert 5 years of data (if available)
                 _LOGGER.info(
                     f"first time for {meter._short_name}, trying to get up to five years"
                 )
                 _data = await meter.get_historic_data(5 * 365)
-            else:
-                # We update the statistics with the last 30 days of data to handle corrections in the data.
-                _data = meter._data
-
-            # HA statistics finest interval is hourly, so let's break it down by hour
-            # Also, do some filtering afterwards, pandas otherwise creates "empty" rows
-            df = pandas.DataFrame(_data)
-            # The binning to full hours will attribute readings at full hours e.g. 9:00 to the bin of 9:00-10:00
-            # However the consumption actually belongs to the 8:00-9:00 bin.
-            # Strictly speaking, the same applies for any binning and reading interval
-            df["readTime"] = df["readTime"] - timedelta(seconds=1)
-            df_hour = (
-                df.groupby(pandas.Grouper(freq="h", key="readTime"))
-                .agg(
-                    {
-                        "CONSUMP": lambda x: numpy.nan if len(x) == 0 else sum(x),
-                        "MR": lambda x: numpy.nan if len(x) == 0 else max(x),
-                    }
-                )
-                .dropna(how="all")
-            )
-            df_dict = df_hour.to_dict(orient="index")
-
-            start = list(df_dict.keys())[0].to_pydatetime() - timedelta(hours=1)
-            stat = await get_instance(self.hass).async_add_executor_job(
-                statistics_during_period,
-                self.hass,
-                start,
-                None,
-                [statistic_id],
-                "hour",
-                None,
-                {"sum"},
-            )
-            if stat:
-                _sum = stat[statistic_id][0]["sum"]
-                last_stats_time = stat[statistic_id][0]["start"]
-                if isinstance(last_stats_time, float):
-                    last_stats_time = datetime.fromtimestamp(
-                        stat[statistic_id][0]["start"]
-                    )
-                else:
-                    last_stats_time = last_stats_time.replace(tzinfo=None)
-            else:
                 _sum = 0.0
-                last_stats_time = None
+                last_time = None
+            else:
+                _data = meter._data
+                last = last_stats[statistic_id][0]
+                _sum = float(last.get("sum") or 0.0)
+                last_time = last["start"]
+                if isinstance(last_time, (int, float)):
+                    last_time = datetime.fromtimestamp(last_time, tz=timezone.utc)
+                elif last_time.tzinfo is None:
+                    last_time = last_time.replace(tzinfo=timezone.utc)
+
+            if not _data:
+                continue
+            df = pandas.DataFrame(_data)
+            if "CONSUMP" not in df.columns:
+                _LOGGER.warning(f"no consumption values for {meter._short_name}")
+                continue
+
+            # A reading at 9:00 belongs to the 8:00-9:00 hour
+            df["readTime"] = df["readTime"] - timedelta(seconds=1)
+            df["CONSUMP"] = pandas.to_numeric(df["CONSUMP"], errors="coerce")
+            grouped = df.groupby(pandas.Grouper(freq="h", key="readTime"))["CONSUMP"]
+            hourly = pandas.DataFrame({"sum": grouped.sum(min_count=1), "count": grouped.count()}).dropna()
+
+            # quarter-hourly meters: only take complete hours (4 values),
+            # otherwise a half-filled hour would be frozen in the statistics
+            needed = 4 if meter._opt_state == "OptIn" else 1
 
             statistics = []
-            last_reading = _sum
-            for start, data in df_dict.items():
-                if "CONSUMP" not in data or "MR" not in data:
+            for start, row in hourly.iterrows():
+                if row["count"] < needed:
                     continue
-
-                consump = data["CONSUMP"]
-                mr = data["MR"]
-                if not mr or mr != mr:  # x != x is a NaN check.
-                    continue
-
-                if not consump or consump != consump:
-                    if (
-                        base_reading == 0
-                    ):  # sum is too unreliable if we don't have base_reading
-                        continue
-                    consump = mr - last_reading
-                    last_reading = mr
-
-                # make sure minutes & (micro)seconds is 0, or HA will throw an error
                 start = start.to_pydatetime().replace(minute=0, second=0, microsecond=0)
-                if (
-                    last_stats_time is not None
-                    and start.replace(tzinfo=None) <= last_stats_time
-                ):
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=timezone.utc)
+                if last_time is not None and start <= last_time:
                     continue
-
+                consump = float(row["sum"])
                 _sum += consump
-                new_stat = StatisticData(
-                    start=start,
-                    state=consump,
-                    sum=_sum,
-                )
+                statistics.append(StatisticData(start=start, state=consump, sum=_sum))
 
-                if base_reading != 0:
-                    new_stat["sum"] = mr - base_reading
-
-                statistics.append(new_stat)
-
-            # metadata = StatisticMetaData(
-            #    has_mean=False,
-            #    has_sum=sensor.get("has_sum"),
-            #    name=f"{meter._short_name} {s}",
-            #    source="recorder",
-            #    state_unit_of_measurement=sensor.get("unit"),
-            #    statistic_id=statistic_id,
-            #    unit_of_measurement=sensor.get("unit"),
-            # )
             metadata = StatisticMetaData(
                 has_mean=False,
                 has_sum=True,
@@ -305,5 +242,4 @@ class SNGrazDataCoordinator(DataUpdateCoordinator):
                 unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
             )
             _LOGGER.info(f"adding {len(statistics)} entries to {statistic_id}")
-            # async_import_statistics(self.hass, metadata, statistics)
             async_add_external_statistics(self.hass, metadata, statistics)
